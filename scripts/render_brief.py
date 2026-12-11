@@ -199,7 +199,11 @@ def image_to_data_uri(path: Path) -> str:
     return f"data:image/{mime};base64,{encoded}"
 
 
-def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
+def build_html(
+    data: dict[str, Any],
+    image_map: dict[int, Path],
+    ref_paths: list[Path] | None = None,
+) -> str:
     """渲染高审美、杂志风中文视觉创意简报 HTML。"""
     meta = data.get("meta", {})
     red_alerts = data.get("red_alerts", [])
@@ -214,28 +218,55 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
     quotes = data.get("raw_quotes", [])
     checklist = data.get("missing_checklist", [])
 
-    # 1.5 参考图视觉解构 & 平替预警（V2.5 新增，无数据时自动隐藏）
+    # 1.5 参考图视觉解构 & 平替预警（V2.5 新增，支持附带客户参考图缩略对照）
     ref_decon_html = ""
     if ref_decon and (ref_decon.get("visual_codes") or ref_decon.get("gap_and_alternatives")):
         codes_li = "".join(f"<li>{esc(x)}</li>" for x in ref_decon.get("visual_codes", []))
         gaps_li = "".join(f"<li>{esc(x)}</li>" for x in ref_decon.get("gap_and_alternatives", []))
         ref_summary = ref_decon.get("summary", "")
+        valid_refs = [p for p in (ref_paths or []) if p.exists()]
+        if valid_refs:
+            ref_thumb = f"""
+            <div class="ref-thumb-box">
+              <img class="ref-thumb-img" src="{image_to_data_uri(valid_refs[0])}" alt="客户风格参考图" />
+              <div class="ref-thumb-cap">客户发来的风格参考图</div>
+            </div>
+            """
+            inner_body = f"""
+            <div class="ref-decon-with-img">
+              {ref_thumb}
+              <div class="ref-decon-stack">
+                <div class="ref-col">
+                  <div class="micro-label">客户真正喜欢的 3 个底层密码</div>
+                  <ul class="ref-list">{codes_li}</ul>
+                </div>
+                <div class="ref-col ref-col-gap">
+                  <div class="micro-label warn-txt">厅况 / 预算落差与乐也平替方案</div>
+                  <ul class="ref-list">{gaps_li}</ul>
+                </div>
+              </div>
+            </div>
+            """
+        else:
+            inner_body = f"""
+            <div class="ref-decon-grid">
+              <div class="ref-col">
+                <div class="micro-label">客户真正喜欢的 3 个底层密码</div>
+                <ul class="ref-list">{codes_li}</ul>
+              </div>
+              <div class="ref-col ref-col-gap">
+                <div class="micro-label warn-txt">厅况 / 预算落差与乐也平替方案</div>
+                <ul class="ref-list">{gaps_li}</ul>
+              </div>
+            </div>
+            """
         ref_decon_html = f"""
         <div class="ref-decon-card">
           <div class="ref-decon-head">
             <span>以图解图 · 客户参考图视觉解构 & 防翻车平替</span>
             {f'<span class="ref-sub">{esc(ref_summary)}</span>' if ref_summary else ''}
           </div>
-          <div class="ref-decon-grid">
-            <div class="ref-col">
-              <div class="micro-label">客户真正喜欢的 3 个底层密码</div>
-              <ul class="ref-list">{codes_li}</ul>
-            </div>
-            <div class="ref-col ref-col-gap">
-              <div class="micro-label warn-txt">厅况 / 预算落差与乐也平替方案</div>
-              <ul class="ref-list">{gaps_li}</ul>
-            </div>
-          </div>
+          {inner_body}
         </div>
         """
 
@@ -638,6 +669,41 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 12px;
+    }}
+    .ref-decon-with-img {{
+      display: grid;
+      grid-template-columns: 225px 1fr;
+      gap: 14px;
+      align-items: stretch;
+    }}
+    .ref-thumb-box {{
+      background: #FAF7F2;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+    }}
+    .ref-thumb-img {{
+      width: 100%;
+      flex: 1;
+      min-height: 150px;
+      max-height: 215px;
+      object-fit: cover;
+      border-radius: 6px;
+      display: block;
+    }}
+    .ref-thumb-cap {{
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      text-align: center;
+      margin-top: 6px;
+    }}
+    .ref-decon-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }}
     .ref-col {{ font-size: 12.5px; }}
     .ref-col-gap {{
@@ -1216,14 +1282,25 @@ def main() -> int:
         if p.exists():
             ref_paths.append(p)
 
+    scenes = data.get("visual_palette", {}).get("concept_scenes", [])
     image_map: dict[int, Path] = {}
+    for idx, scene in enumerate(scenes[:4]):
+        preset = scene.get("image_path")
+        if preset:
+            p = Path(str(preset)).expanduser()
+            if not p.is_absolute():
+                p = (input_path.parent / p).resolve()
+            if p.exists():
+                image_map[idx] = p
+
     if args.generate_images:
         api_key, base_url = load_api_credentials(args.api_key, args.base_url)
         if not api_key:
-            print("[提示] 未在环境变量或 ~/.hermes/.env 中找到 API Key，跳过生图并采用构图占位卡。", file=sys.stderr)
+            print("[提示] 未在环境变量或 ~/.hermes/.env 中找到 API Key，跳过在线生图并采用本地图或占位卡。", file=sys.stderr)
         else:
-            scenes = data.get("visual_palette", {}).get("concept_scenes", [])
             for idx, scene in enumerate(scenes[:4]):
+                if idx in image_map:
+                    continue
                 prompt = scene.get("prompt", "")
                 if prompt:
                     save_file = outdir / f"concept_{idx + 1}.png"
@@ -1239,7 +1316,7 @@ def main() -> int:
                     if result:
                         image_map[idx] = result
 
-    html_content = build_html(data, image_map)
+    html_content = build_html(data, image_map, ref_paths=ref_paths)
     html_path = outdir / "brief.html"
     png_path = outdir / "brief.png"
     pdf_path = outdir / "brief.pdf"
