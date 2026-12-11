@@ -1,0 +1,12 @@
+output/
+.env
+*.local.*
+__pycache__/
+*.pyc
+.DS_Store
+*orders*
+*secret*
+*.png
+*.pdf
+!examples/*.png
+!examples/*.jpg
