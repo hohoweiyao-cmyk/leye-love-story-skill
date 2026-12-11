@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_IMAGE_BASE_URL = "https://ai.beidiaoniu.com/v1"
-DEFAULT_IMAGE_MODEL = "doubao-seedream-5.5"
+DEFAULT_IMAGE_MODEL = "doubao-seedream-5.0-pro"
 
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -50,25 +50,62 @@ def find_chrome() -> str | None:
     return None
 
 
-def generate_concept_image(
-    prompt: str,
-    save_path: Path,
-    api_key: str,
-    base_url: str,
-    model: str,
-) -> Path | None:
-    """调用中转站 OpenAI 兼容图片接口生成概念参考图。"""
-    endpoint = base_url.rstrip("/") + "/images/generations"
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": prompt,
-            "n": 1,
-            "size": "1024x768",
-            "response_format": "b64_json",
-        }
-    ).encode("utf-8")
+def parse_env_file(env_path: Path) -> dict[str, str]:
+    """安全解析 .env 文件中的键值对，不打印或泄露敏感内容。"""
+    result: dict[str, str] = {}
+    if not env_path.exists():
+        return result
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                result[key] = val
+    except OSError:
+        return result
+    return result
 
+
+def load_api_credentials(
+    cli_key: str = "",
+    cli_base: str = "",
+) -> tuple[str, str]:
+    """按优先级自动获取中转站 API Key 与 Base URL（零配置适配老板 Mac mini）。"""
+    hermes_env = parse_env_file(Path.home() / ".hermes" / ".env")
+    api_key = (
+        cli_key
+        or os.getenv("BEIDIAONIU_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or hermes_env.get("BEIDIAONIU_API_KEY")
+        or hermes_env.get("OPENAI_API_KEY")
+        or hermes_env.get("API_KEY")
+        or ""
+    )
+    base_url = (
+        cli_base
+        or os.getenv("BEIDIAONIU_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or hermes_env.get("BEIDIAONIU_BASE_URL")
+        or hermes_env.get("OPENAI_BASE_URL")
+        or DEFAULT_IMAGE_BASE_URL
+    )
+    return api_key.strip(), base_url.strip()
+
+
+def _post_image_request(
+    endpoint: str,
+    api_key: str,
+    body_obj: dict[str, Any],
+    save_path: Path,
+) -> Path | None:
+    """发送单次生图请求并保存本地图片。"""
+    payload = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
         data=payload,
@@ -78,19 +115,79 @@ def generate_concept_image(
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        item = (body.get("data") or [{}])[0]
-        if item.get("b64_json"):
-            save_path.write_bytes(base64.b64decode(item["b64_json"]))
-            return save_path
-        if item.get("url"):
-            with urllib.request.urlopen(item["url"], timeout=60) as img_resp:
-                save_path.write_bytes(img_resp.read())
-            return save_path
-    except Exception as exc:  # noqa: BLE001
-        print(f"[警告] 概念图生成失败（已自动降级为构图占位卡）：{exc}", file=sys.stderr)
+    with urllib.request.urlopen(req, timeout=110) as resp:
+        resp_data = json.loads(resp.read().decode("utf-8"))
+    item = (resp_data.get("data") or [{}])[0]
+    if item.get("b64_json"):
+        save_path.write_bytes(base64.b64decode(item["b64_json"]))
+        return save_path
+    if item.get("url"):
+        with urllib.request.urlopen(item["url"], timeout=60) as img_resp:
+            save_path.write_bytes(img_resp.read())
+        return save_path
+    return None
+
+
+def generate_concept_image(
+    prompt: str,
+    save_path: Path,
+    api_key: str,
+    base_url: str,
+    model: str,
+    is_logo: bool = False,
+    ref_image_paths: list[Path] | None = None,
+) -> Path | None:
+    """调用中转站图片接口生成概念参考图或 Logo 草图（支持垫图与三层重试兜底）。"""
+    endpoint = base_url.rstrip("/") + "/images/generations"
+    preferred_size = "1024x1024" if is_logo else "1024x768"
+
+    ref_uris: list[str] = []
+    for p in (ref_image_paths or [])[:2]:
+        if p.exists() and p.is_file():
+            ref_uris.append(image_to_data_uri(p))
+
+    attempts: list[dict[str, Any]] = []
+    if ref_uris and not is_logo:
+        attempts.append(
+            {
+                "model": model,
+                "prompt": prompt,
+                "image": ref_uris[0] if len(ref_uris) == 1 else ref_uris,
+                "n": 1,
+                "size": preferred_size,
+                "response_format": "b64_json",
+            }
+        )
+    attempts.append(
+        {
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+            "size": preferred_size,
+            "response_format": "b64_json",
+        }
+    )
+    attempts.append(
+        {
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+        }
+    )
+
+    last_err: Exception | None = None
+    for idx, body_obj in enumerate(attempts):
+        try:
+            saved = _post_image_request(endpoint, api_key, body_obj, save_path)
+            if saved:
+                return saved
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            if idx == 0 and "image" in body_obj:
+                print("[提示] 垫图参数不兼容，自动切换纯文生图重试...", file=sys.stderr)
+            continue
+
+    print(f"[警告] 概念图生成失败（已自动降级为构图占位卡）：{last_err}", file=sys.stderr)
     return None
 
 
@@ -107,6 +204,7 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
     meta = data.get("meta", {})
     red_alerts = data.get("red_alerts", [])
     budget_note = data.get("budget_audit_note", "")
+    ref_decon = data.get("reference_deconstruction", {})
     big_idea = data.get("one_big_idea", {})
     palette = data.get("visual_palette", {})
     zones = data.get("spatial_zones", [])
@@ -115,6 +213,31 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
     ppt = data.get("ppt_copy", {})
     quotes = data.get("raw_quotes", [])
     checklist = data.get("missing_checklist", [])
+
+    # 1.5 参考图视觉解构 & 平替预警（V2.5 新增，无数据时自动隐藏）
+    ref_decon_html = ""
+    if ref_decon and (ref_decon.get("visual_codes") or ref_decon.get("gap_and_alternatives")):
+        codes_li = "".join(f"<li>{esc(x)}</li>" for x in ref_decon.get("visual_codes", []))
+        gaps_li = "".join(f"<li>{esc(x)}</li>" for x in ref_decon.get("gap_and_alternatives", []))
+        ref_summary = ref_decon.get("summary", "")
+        ref_decon_html = f"""
+        <div class="ref-decon-card">
+          <div class="ref-decon-head">
+            <span>以图解图 · 客户参考图视觉解构 & 防翻车平替</span>
+            {f'<span class="ref-sub">{esc(ref_summary)}</span>' if ref_summary else ''}
+          </div>
+          <div class="ref-decon-grid">
+            <div class="ref-col">
+              <div class="micro-label">客户真正喜欢的 3 个底层密码</div>
+              <ul class="ref-list">{codes_li}</ul>
+            </div>
+            <div class="ref-col ref-col-gap">
+              <div class="micro-label warn-txt">厅况 / 预算落差与乐也平替方案</div>
+              <ul class="ref-list">{gaps_li}</ul>
+            </div>
+          </div>
+        </div>
+        """
 
     # 1. 顶部红黄警报区
     alerts_html = ""
@@ -158,25 +281,35 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
         </div>
         """
 
-    # 3. 概念参考图 / 构图指南卡
+    # 3. 概念参考图 / 构图指南卡（支持最多 4 张：Logo 草图 / 迎宾 / 主舞台 A / 主舞台 B）
     scenes_html = ""
     for idx, scene in enumerate(palette.get("concept_scenes", [])):
         img_path = image_map.get(idx)
+        is_ab = bool(scene.get("is_ab_upgrade"))
+        is_logo = bool(scene.get("is_logo"))
+        card_cls = "concept-card concept-card-b" if is_ab else "concept-card"
+        badge_html = '<span class="concept-badge-b">B 版加单升级</span>' if is_ab else (
+            '<span class="concept-badge-logo">专属图形</span>' if is_logo else ""
+        )
         if img_path and img_path.exists():
-            media_block = f'<img class="concept-img" src="{image_to_data_uri(img_path)}" alt="{esc(scene.get("zone", ""))}"/>'
+            img_cls = "concept-img concept-img-logo" if is_logo else "concept-img"
+            media_block = f'<img class="{img_cls}" src="{image_to_data_uri(img_path)}" alt="{esc(scene.get("zone", ""))}"/>'
             note_block = f'<div class="concept-note">{esc(scene.get("composition_notes", ""))}</div>'
         else:
             media_block = f"""
             <div class="concept-placeholder">
-              <div class="placeholder-top">待生图概念卡 · 可配合中转站 doubao-seedream-5.5 出图</div>
+              <div class="placeholder-top">待生图概念卡 · 配合 --generate-images 默认由 Seedream 5.0 出图</div>
               <div class="placeholder-comp"><strong>空间构图指引：</strong>{esc(scene.get("composition_notes", ""))}</div>
               <div class="placeholder-prompt"><span>AI 生图参考词：</span>{esc(scene.get("prompt", ""))}</div>
             </div>
             """
             note_block = ""
         scenes_html += f"""
-        <div class="concept-card">
-          <div class="concept-label">{esc(scene.get("zone", ""))}</div>
+        <div class="{card_cls}">
+          <div class="concept-label-row">
+            <span class="concept-label">{esc(scene.get("zone", ""))}</span>
+            {badge_html}
+          </div>
           {media_block}
           {note_block}
         </div>
@@ -444,8 +577,77 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
       border-radius: 10px;
       padding: 12px;
     }}
-    .concept-label {{ font-size: 13px; font-weight: 700; margin-bottom: 8px; color: var(--ink); }}
+    .concept-card-b {{
+      border: 1.5px solid var(--gold);
+      background: #FFFDF9;
+    }}
+    .concept-label-row {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+    }}
+    .concept-label {{ font-size: 13px; font-weight: 700; color: var(--ink); }}
+    .concept-badge-b {{
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #8A5F36;
+      background: var(--gold-soft);
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }}
+    .concept-badge-logo {{
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink);
+      background: #EFEAE1;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }}
     .concept-img {{ width: 100%; height: 210px; object-fit: cover; border-radius: 8px; display: block; }}
+    .concept-img-logo {{
+      object-fit: contain;
+      background: #FFFFFF;
+      border: 1px solid var(--line);
+      padding: 10px;
+    }}
+    /* 参考图视觉解构卡 */
+    .ref-decon-card {{
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }}
+    .ref-decon-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      font-size: 13.5px;
+      font-weight: 700;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      border-bottom: 1px dashed var(--line);
+    }}
+    .ref-sub {{ font-size: 11.5px; font-weight: 500; color: var(--muted); }}
+    .ref-decon-grid {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }}
+    .ref-col {{ font-size: 12.5px; }}
+    .ref-col-gap {{
+      background: var(--warn-bg);
+      border-radius: 8px;
+      padding: 8px 11px;
+    }}
+    .warn-txt {{ color: var(--warn); }}
+    .ref-list {{ padding-left: 16px; }}
+    .ref-list li + li {{ margin-top: 4px; }}
     .concept-placeholder {{
       background: linear-gradient(135deg, #F5EFE6 0%, #EDE5D8 100%);
       border: 1px dashed #C7B9A5;
@@ -668,6 +870,8 @@ def build_html(data: dict[str, Any], image_map: dict[int, Path]) -> str:
       <div class="idea-sub">{esc(big_idea.get("subtitle", ""))}</div>
       <div class="idea-logic">{esc(big_idea.get("design_logic", ""))}</div>
     </div>
+
+    {ref_decon_html}
 
     <div class="pills-wrap">
       {style_tags}
@@ -986,9 +1190,12 @@ def main() -> int:
     parser.add_argument(
         "--generate-images",
         action="store_true",
-        help="调用中转站接口生成主舞台/迎宾区概念参考图（需配置 BEIDIAONIU_API_KEY 或 OPENAI_API_KEY）",
+        help="调用中转站接口生成 Logo 草图与概念参考图（默认自动读取环境变量或 ~/.hermes/.env）",
     )
-    parser.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL, help="生图模型 ID")
+    parser.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL, help="生图模型 ID（默认 doubao-seedream-5.0-pro）")
+    parser.add_argument("--api-key", default="", help="可选：显式指定中转站 API Key")
+    parser.add_argument("--base-url", default="", help="可选：显式指定中转站 Base URL")
+    parser.add_argument("--ref-images", default="", help="可选：逗号分隔的客户参考图/空场图本地路径")
     args = parser.parse_args()
 
     input_path = Path(args.input).expanduser().resolve()
@@ -997,19 +1204,38 @@ def main() -> int:
 
     data = json.loads(input_path.read_text(encoding="utf-8"))
 
+    # 收集本地参考图（CLI 参数优先，其次 JSON 中 reference_deconstruction.ref_image_paths）
+    ref_paths: list[Path] = []
+    raw_refs = [x.strip() for x in args.ref_images.split(",") if x.strip()]
+    if not raw_refs:
+        raw_refs = data.get("reference_deconstruction", {}).get("ref_image_paths", []) or []
+    for raw_ref in raw_refs:
+        p = Path(str(raw_ref)).expanduser()
+        if not p.is_absolute():
+            p = (input_path.parent / p).resolve()
+        if p.exists():
+            ref_paths.append(p)
+
     image_map: dict[int, Path] = {}
     if args.generate_images:
-        api_key = os.getenv("BEIDIAONIU_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-        base_url = os.getenv("BEIDIAONIU_BASE_URL") or DEFAULT_IMAGE_BASE_URL
+        api_key, base_url = load_api_credentials(args.api_key, args.base_url)
         if not api_key:
-            print("[提示] 未设置 BEIDIAONIU_API_KEY / OPENAI_API_KEY，跳过生图并采用构图占位卡。", file=sys.stderr)
+            print("[提示] 未在环境变量或 ~/.hermes/.env 中找到 API Key，跳过生图并采用构图占位卡。", file=sys.stderr)
         else:
             scenes = data.get("visual_palette", {}).get("concept_scenes", [])
-            for idx, scene in enumerate(scenes[:2]):
+            for idx, scene in enumerate(scenes[:4]):
                 prompt = scene.get("prompt", "")
                 if prompt:
                     save_file = outdir / f"concept_{idx + 1}.png"
-                    result = generate_concept_image(prompt, save_file, api_key, base_url, args.image_model)
+                    result = generate_concept_image(
+                        prompt=prompt,
+                        save_path=save_file,
+                        api_key=api_key,
+                        base_url=base_url,
+                        model=args.image_model,
+                        is_logo=bool(scene.get("is_logo")),
+                        ref_image_paths=ref_paths,
+                    )
                     if result:
                         image_map[idx] = result
 
